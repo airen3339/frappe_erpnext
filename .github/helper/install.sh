@@ -32,51 +32,6 @@ mkdir frappe
 ) &
 clone_pid=$!
 
-wait $apt_pid
-wait $pip_pid
-wait $clone_pid
-
-pushd frappe
-git checkout FETCH_HEAD
-popd
-
-# ---------------------------------------------------------------------------
-# Phase 2 — bench init and site setup
-# ---------------------------------------------------------------------------
-
-bench init --skip-assets --frappe-path ~/frappe --python "$(which python)" frappe-bench
-
-mkdir ~/frappe-bench/sites/test_site
-
-if [ "$DB" == "mariadb" ];then
-    cp -r "${GITHUB_WORKSPACE}/.github/helper/site_config_mariadb.json" ~/frappe-bench/sites/test_site/site_config.json
-else
-    cp -r "${GITHUB_WORKSPACE}/.github/helper/site_config_postgres.json" ~/frappe-bench/sites/test_site/site_config.json
-fi
-
-
-if [ "$DB" == "mariadb" ];then
-    mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL character_set_server = 'utf8mb4'"
-    mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "SET GLOBAL collation_server = 'utf8mb4_unicode_ci'"
-
-    # Belt-and-suspenders: also set performance variables at runtime in case
-    # MARIADB_EXTRA_FLAGS was not honoured by the container image.
-    mariadb --host 127.0.0.1 --port 3306 -u root -proot \
-        -e "SET GLOBAL innodb_flush_log_at_trx_commit=0; SET GLOBAL sync_binlog=0;"
-
-    mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "CREATE USER 'test_frappe'@'localhost' IDENTIFIED BY 'test_frappe'"
-    mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "CREATE DATABASE test_frappe"
-    mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "GRANT ALL PRIVILEGES ON \`test_frappe\`.* TO 'test_frappe'@'localhost'"
-
-    mariadb --host 127.0.0.1 --port 3306 -u root -proot -e "FLUSH PRIVILEGES"
-fi
-
-if [ "$DB" == "postgres" ];then
-    echo "travis" | psql -h 127.0.0.1 -p 5432 -c "CREATE DATABASE test_frappe" -U postgres;
-    echo "travis" | psql -h 127.0.0.1 -p 5432 -c "CREATE USER test_frappe WITH PASSWORD 'test_frappe'" -U postgres;
-fi
-
-
 install_whktml() {
     # Re-use the .deb if the wkhtmltopdf cache step already restored it.
     if [ ! -f /tmp/wkhtmltox.deb ]; then
@@ -88,20 +43,49 @@ install_whktml &
 wkpid=$!
 
 
-cd ~/frappe-bench || exit
+wait $wkpid
+wait $apt_pid
+wait $pip_pid
+wait $clone_pid
 
+# Reset mariadb root password
+sudo mariadb -e "ALTER USER 'root'@'localhost' IDENTIFIED VIA mysql_native_password USING PASSWORD('test_pass'); FLUSH PRIVILEGES;"
+
+pushd frappe
+git checkout FETCH_HEAD
+popd
+
+# ---------------------------------------------------------------------------
+# Phase 2 — bench init and site setup
+# ---------------------------------------------------------------------------
+
+bench init --skip-assets --frappe-path ~/frappe --python "$(which python)" frappe-bench
+
+cd frappe-bench
+bench get-app erpnext "${GITHUB_WORKSPACE}" --skip-assets
+bench get-app payments --branch develop --skip-assets
+bench setup requirements --dev
+
+function setup_site() {
+    local site=$1
+    bench new-site --db-root-username root --db-root-password test_pass --admin-password test_pass $site --install-app erpnext --install-app payments &
+    new_site_pids+=($!)
+}
+
+# Site names are driven by the matrix via SITE1 / SITE2 env vars set in the workflow.
+declare -a sites
+sites=("$SITE1" "$SITE2")
+
+for site in "${sites[@]}"; do
+    setup_site "$site"
+done
+
+for pid in "${new_site_pids[@]}"; do
+    wait "$pid"
+done
+
+# disable unwated redis, socketio and watcher processes
 sed -i 's/watch:/# watch:/g' Procfile
 sed -i 's/schedule:/# schedule:/g' Procfile
 sed -i 's/socketio:/# socketio:/g' Procfile
 sed -i 's/redis_socketio:/# redis_socketio:/g' Procfile
-
-bench get-app payments --branch develop
-bench get-app erpnext "${GITHUB_WORKSPACE}"
-
-if [ "$TYPE" == "server" ]; then bench setup requirements --dev; fi
-
-wait $wkpid
-
-bench start &>> ~/frappe-bench/bench_start.log &
-CI=Yes bench build --app frappe &
-bench --site test_site reinstall --yes
